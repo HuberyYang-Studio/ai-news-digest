@@ -17,7 +17,7 @@
 
 ## 运行与验证
 
-- 命令及参数见 [README 的快速开始](README.md#快速开始)。`pnpm dev` 读取示例数据，`pnpm build` 只用本地 JSON 生成静态站，`pnpm preview` 用于核对构建产物。
+- 命令及参数见 [README 的快速开始](README.zh-CN.md#快速开始)。`pnpm dev` 读取示例数据，`pnpm build` 只用本地 JSON 生成静态站，`pnpm preview` 用于核对构建产物。
 - `pnpm collect` 会请求 RSS 并写入当天快照。`pnpm publish-issue` 与 `pnpm rebuild-issue` 默认会请求 DeepL，即使出刊命令带了 `--dry-run`。离线验证用 `--skip-translation`。
 - 交接和出刊回归使用 Node 内置测试，执行 `node --import tsx --test tests/*.test.ts`。改选取时，用 `pnpm rebuild-issue <期号> --skip-translation` 在隔离的内容副本上重算有原料的往期并核对 JSON。重算会覆盖目标期号文件。
 - 改渲染时，用 `pnpm build` 和 `pnpm preview` 核对真实内容。改 Markdown 后运行 `pnpm check-docs`。改 README 时，用 `git ls-files` 核对相对链接的目标可随这次变更入库。

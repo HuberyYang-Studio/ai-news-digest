@@ -1,7 +1,7 @@
 # 选取算法：参数从哪来，怎么改
 
 > 算法**是什么**（IDF 加权 Jaccard、阈值 0.18、排序依次看哪些字段）在
-> [README「内容怎么选」](../README.md#内容怎么选) 里有唯一一份描述。
+> [README「内容怎么选」](../README.zh-CN.md#内容怎么选) 里有唯一一份描述。
 > 这篇讲的是那些数字**怎么量出来的**，以及要改它们该走什么流程。
 > 代码在 [`src/data/build-issue.ts`](../src/data/build-issue.ts)。
 
