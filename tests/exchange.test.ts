@@ -210,29 +210,39 @@ test('a retry after timeout uses a fresh connection', { timeout: 25000 }, async 
   assert.equal(disconnected, true)
 })
 
-test('retry is opt-in, limited to one extra attempt on 502 and skips 429', async (t) => {
+test('retry is opt-in, limited to one extra attempt on 502 or connection reset and skips 429', async (t) => {
   const counts = new Map<string, number>()
   const base = await serveFeed(t, (req, res) => {
     const path = req.url!
     const count = (counts.get(path) ?? 0) + 1
     counts.set(path, count)
-    if (path === '/recover' && count === 2)
+    if (path.endsWith('/recover') && count === 2)
       res.end(rss)
+    else if (path.startsWith('/reset/'))
+      req.socket.destroy()
     else
       res.writeHead(path === '/limited' ? 429 : 502).end()
   })
   const retry = { name: 'retry', category: 'test', retryOnTransientError: true }
-  const [recovered, failed, limited, regular] = await Promise.all([
-    fetchSource({ ...retry, url: `${base}/recover` }, false),
-    fetchSource({ ...retry, url: `${base}/fail` }, false),
-    fetchSource({ ...retry, url: `${base}/limited` }, false),
-    fetchSource({ name: 'regular', category: 'test', url: `${base}/regular` }, false),
-  ])
-  assert.equal(recovered.items.length, 1)
-  assert.match(failed.error ?? '', /502/)
+  await Promise.all(['/502', '/reset'].map(async (path) => {
+    const url = base + path
+    const [recovered, failed, regular] = await Promise.all([
+      fetchSource({ ...retry, url: `${url}/recover` }, false),
+      fetchSource({ ...retry, url: `${url}/fail` }, false),
+      fetchSource({ name: 'regular', category: 'test', url: `${url}/regular` }, false),
+    ])
+    assert.equal(recovered.error, null)
+    assert.equal(recovered.items.length, 1)
+    const error = path === '/502' ? /502/ : /socket hang up|ECONNRESET/
+    assert.match(failed.error ?? '', error)
+    assert.match(regular.error ?? '', error)
+    assert.equal(counts.get(`${path}/recover`), 2)
+    assert.equal(counts.get(`${path}/fail`), 2)
+    assert.equal(counts.get(`${path}/regular`), 1)
+  }))
+  const limited = await fetchSource({ ...retry, url: `${base}/limited` }, false)
   assert.match(limited.error ?? '', /429/)
-  assert.match(regular.error ?? '', /502/)
-  assert.deepEqual(Object.fromEntries(counts), { '/recover': 2, '/fail': 2, '/limited': 1, '/regular': 1 })
+  assert.equal(counts.get('/limited'), 1)
 })
 
 test('both transports abort a response that never finishes sending RSS', { timeout: 23000 }, async (t) => {

@@ -113,8 +113,10 @@ async function readFeed(source: Source) {
   }
   catch (err) {
     // rss-parser 只在错误消息中提供 HTTP 状态和超时信息。
+    const code = err instanceof Error && 'code' in err ? err.code : undefined
     const transient = /^(?:Status code 502|(?:Request )?timed out after \d+ms)$/.test(errorMessage(err))
-      || (err instanceof Error && (err.name === 'TimeoutError' || ('code' in err && err.code === 'ETIMEDOUT')))
+      || (err instanceof Error && err.name === 'TimeoutError')
+      || code === 'ETIMEDOUT' || code === 'ECONNRESET'
     if (!source.retryOnTransientError || !transient)
       throw err
     await delay(2000)

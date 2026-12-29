@@ -89,7 +89,7 @@ RSS 只能提供有限的最新条目。采集作业多次检查当日状态，�
 | --- | --- | --- |
 | `enabled` | `true` | 设为 `false` 时跳过采集和失败统计，保留选稿权重。VentureBeat AI 因持续返回 429 暂停，验证订阅恢复后可移除此设置。 |
 | `autoDecompress` | `false` | Google DeepMind Blog 使用原生 `fetch` 自动解压响应，再用 `rss-parser` 解析 XML。 |
-| `retryOnTransientError` | `false` | Hacker News (AI) 仅在超时或 HTTP 502 时等待 2 秒再试一次，最终失败才计入快照。 |
+| `retryOnTransientError` | `false` | Hacker News (AI) 仅在超时、HTTP 502 或连接重置（`ECONNRESET`）时等待 2 秒再试一次，最终失败才计入快照。 |
 
 ## 定时任务的执行机制
 
