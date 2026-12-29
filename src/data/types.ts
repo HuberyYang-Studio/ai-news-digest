@@ -4,6 +4,9 @@ export interface Source {
   category: string
   /** 来源权重，聚类后决定哪条当代表条、同分时谁排前面；缺省 1 */
   priority?: number
+  enabled?: boolean
+  autoDecompress?: boolean
+  retryOnTransientError?: boolean
 }
 
 /**

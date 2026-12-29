@@ -1,3 +1,6 @@
+import type { RequestListener } from 'node:http'
+// eslint-disable-next-line test/no-import-node-test -- 使用 Node 内置运行器的测试上下文。
+import type { TestContext } from 'node:test'
 import type { Snapshot } from '../src/data/types'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -7,7 +10,9 @@ import { join } from 'node:path'
 import process from 'node:process'
 // eslint-disable-next-line test/no-import-node-test -- 本项目的回归用例使用 Node 内置运行器。
 import { test } from 'node:test'
+import { gzipSync } from 'node:zlib'
 import { readIssue } from '../src/data/content-store'
+import { collectSnapshot, fetchSource } from '../src/data/fetch-sources'
 
 const snapshot: Snapshot = {
   collectedAt: '2026-12-13T23:23:00.000Z',
@@ -128,16 +133,10 @@ test('DeepL classification preserves input order and rejects incomplete response
   assert.equal((await translateBatch(input)).status, 'retryable')
 })
 
-test('a source timeout closes the request that never finishes sending RSS', { timeout: 23000 }, async (t) => {
-  const { fetchSource } = await import('../src/data/fetch-sources')
-  let disconnected = false
-  const server = createServer((_request, response) => {
-    response.on('close', () => {
-      disconnected = true
-    })
-    response.writeHead(200, { 'Content-Type': 'application/rss+xml' })
-    response.write('<rss><channel>')
-  })
+const rss = '<rss version="2.0"><channel><item><title>News</title><link>https://example.com/news</link></item></channel></rss>'
+
+async function serveFeed(t: TestContext, handler: RequestListener) {
+  const server = createServer(handler)
   t.after(() => {
     server.closeAllConnections()
     server.close()
@@ -145,15 +144,112 @@ test('a source timeout closes the request that never finishes sending RSS', { ti
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
   assert(address && typeof address !== 'string')
-  const source = {
-    name: 'loopback feed',
-    category: 'test',
-    url: `http://127.0.0.1:${address.port}`,
+  return `http://127.0.0.1:${address.port}`
+}
+
+test('a paused source makes no requests and does not shift snapshot errors', async (t) => {
+  const paths: string[] = []
+  const base = await serveFeed(t, (req, res) => {
+    paths.push(req.url!)
+    if (req.url === '/ok')
+      res.end(rss)
+    else
+      res.writeHead(502).end()
+  })
+  const result = await collectSnapshot({
+    reportError: false,
+    sources: [
+      { name: 'paused', category: 'test', url: `${base}/paused`, enabled: false },
+      { name: 'failed', category: 'test', url: `${base}/fail` },
+      { name: 'working', category: 'test', url: `${base}/ok` },
+    ],
+  })
+  assert.deepEqual(paths.sort(), ['/fail', '/ok'])
+  assert.deepEqual(result.errors.map(error => error.source), ['failed'])
+  assert.deepEqual(result.items.map(item => item.source), ['working'])
+})
+
+test('automatic decompression handles gzip and plain XML and rejects non-success responses', async (t) => {
+  const base = await serveFeed(t, (req, res) => {
+    if (req.url === '/gzip') {
+      res.setHeader('Content-Encoding', 'gzip')
+      res.end(gzipSync(rss))
+      return
+    }
+    res.statusCode = req.url === '/plain' ? 200 : 429
+    res.end(rss)
+  })
+  const source = { name: 'compressed', category: 'test', autoDecompress: true }
+  for (const path of ['/gzip', '/plain']) {
+    const result = await fetchSource({ ...source, url: base + path }, false)
+    assert.equal(result.error, null)
+    assert.deepEqual(result.items.map(item => item.title), ['News'])
   }
-  const result = await fetchSource(source, false)
-  assert.match(result.error ?? '', /timed out/)
-  await new Promise(resolve => setTimeout(resolve, 300))
+  const failed = await fetchSource({ ...source, url: base }, false)
+  assert.match(failed.error ?? '', /429/)
+  assert.equal(failed.items.length, 0)
+})
+
+test('a retry after timeout uses a fresh connection', { timeout: 25000 }, async (t) => {
+  let calls = 0
+  let disconnected = false
+  const url = await serveFeed(t, (_, res) => {
+    if (++calls === 1) {
+      res.on('close', () => {
+        disconnected = true
+      })
+      res.write('<rss><channel>')
+      return
+    }
+    res.end(rss)
+  })
+  const result = await fetchSource({ name: 'slow', category: 'test', retryOnTransientError: true, url }, false)
+  assert.equal(result.error, null)
+  assert.equal(result.items.length, 1)
+  assert.equal(calls, 2)
   assert.equal(disconnected, true)
+})
+
+test('retry is opt-in, limited to one extra attempt on 502 and skips 429', async (t) => {
+  const counts = new Map<string, number>()
+  const base = await serveFeed(t, (req, res) => {
+    const path = req.url!
+    const count = (counts.get(path) ?? 0) + 1
+    counts.set(path, count)
+    if (path === '/recover' && count === 2)
+      res.end(rss)
+    else
+      res.writeHead(path === '/limited' ? 429 : 502).end()
+  })
+  const retry = { name: 'retry', category: 'test', retryOnTransientError: true }
+  const [recovered, failed, limited, regular] = await Promise.all([
+    fetchSource({ ...retry, url: `${base}/recover` }, false),
+    fetchSource({ ...retry, url: `${base}/fail` }, false),
+    fetchSource({ ...retry, url: `${base}/limited` }, false),
+    fetchSource({ name: 'regular', category: 'test', url: `${base}/regular` }, false),
+  ])
+  assert.equal(recovered.items.length, 1)
+  assert.match(failed.error ?? '', /502/)
+  assert.match(limited.error ?? '', /429/)
+  assert.match(regular.error ?? '', /502/)
+  assert.deepEqual(Object.fromEntries(counts), { '/recover': 2, '/fail': 2, '/limited': 1, '/regular': 1 })
+})
+
+test('both transports abort a response that never finishes sending RSS', { timeout: 23000 }, async (t) => {
+  let disconnected = 0
+  const url = await serveFeed(t, (_, response) => {
+    response.on('close', () => {
+      disconnected++
+    })
+    response.writeHead(200, { 'Content-Type': 'application/rss+xml' })
+    response.write('<rss><channel>')
+  })
+  const source = { name: 'loopback feed', category: 'test', url }
+  const results = await Promise.all([fetchSource(source, false), fetchSource({ ...source, autoDecompress: true }, false)])
+  for (const result of results)
+    assert.match(result.error ?? '', /timed out|timeout/i)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(disconnected, 2)
 })
 
 test('status reflects the live pointer, backup and real calendar days without rewriting unchanged files', async (t) => {

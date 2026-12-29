@@ -1,4 +1,5 @@
 import type { Snapshot, SnapshotItem, SnapshotSourceError, Source } from './types'
+import { setTimeout as delay } from 'node:timers/promises'
 import Parser from 'rss-parser'
 import sourcesData from '../../sources.json'
 import { errorMessage, withTimeout } from '../utils/network'
@@ -84,11 +85,46 @@ export interface FetchSourceResult {
   error: string | null
 }
 
-export async function fetchSource(source: Source, reportError = true): Promise<FetchSourceResult> {
+async function requestFeed(source: Source) {
   const controller = new AbortController()
   try {
     const parser = new Parser({ ...parserOptions, requestOptions: { signal: controller.signal } })
-    const feed = await withTimeout(parser.parseURL(source.url), FETCH_TIMEOUT_MS)
+    if (!source.autoDecompress)
+      return await withTimeout(parser.parseURL(source.url), FETCH_TIMEOUT_MS)
+
+    // 部分源即使未声明支持 gzip 也会返回压缩内容，交给 fetch 解压一次。
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(parserOptions.timeout)])
+    const feed = fetch(source.url, { headers: parserOptions.headers, signal }).then(async (response) => {
+      if (!response.ok)
+        throw new Error(`Status code ${response.status}`)
+      return parser.parseString(await response.text())
+    })
+    return await withTimeout(feed, FETCH_TIMEOUT_MS)
+  }
+  finally {
+    // rss-parser 超时只结束 Promise，每次尝试结束都要关闭底层连接。
+    controller.abort()
+  }
+}
+
+async function readFeed(source: Source) {
+  try {
+    return await requestFeed(source)
+  }
+  catch (err) {
+    // rss-parser 只在错误消息中提供 HTTP 状态和超时信息。
+    const transient = /^(?:Status code 502|(?:Request )?timed out after \d+ms)$/.test(errorMessage(err))
+      || (err instanceof Error && (err.name === 'TimeoutError' || ('code' in err && err.code === 'ETIMEDOUT')))
+    if (!source.retryOnTransientError || !transient)
+      throw err
+    await delay(2000)
+    return requestFeed(source)
+  }
+}
+
+export async function fetchSource(source: Source, reportError = true): Promise<FetchSourceResult> {
+  try {
+    const feed = await readFeed(source)
     const seenLinks = new Set<string>()
     const items: SnapshotItem[] = (feed.items || [])
       .filter((item) => {
@@ -135,20 +171,16 @@ export async function fetchSource(source: Source, reportError = true): Promise<F
       console.warn(`[warn] failed to fetch "${source.name}" (${source.url}): ${message}`)
     return { items: [], error: message }
   }
-  finally {
-    // rss-parser 超时时只结束 Promise，关闭底层连接才能让作业退出。
-    controller.abort()
-  }
 }
 
 /**
- * 并发抓取全部来源，汇总成一份当日快照。
+ * 并发抓取启用的来源，汇总成一份当日快照。
  *
  * 单源失败被 fetchSource 内部吞掉并记进 errors，不会让整次采集失败——
  * 延续「一个坏源不拖垮全局」的既有哲学。
  */
-export async function collectSnapshot({ reportError = true } = {}): Promise<Snapshot> {
-  const sources = sourcesData as Source[]
+export async function collectSnapshot({ reportError = true, sources: configured = sourcesData as Source[] } = {}): Promise<Snapshot> {
+  const sources = configured.filter(source => source.enabled !== false)
   const results = await Promise.all(sources.map(source => fetchSource(source, reportError)))
 
   const items: SnapshotItem[] = []
